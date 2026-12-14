@@ -420,6 +420,69 @@ test.describe("domain rules", () => {
     );
   });
 
+  test("a single sign-on provider: a page's link leaves the tab where it is, a typed address follows the rule", async ({
+    facet,
+  }) => {
+    const A = await facet.container("A");
+    const W = await facet.container("Work");
+    await facet.api("setDomainRule", {
+      domain: "cdn.localhost",
+      action: "always",
+      containerId: W.id,
+      sso: "keep",
+    });
+    const tab = await facet.openIn(A.name, at("b.localhost", "/whoami"));
+    const target = at("cdn.localhost", "/whoami");
+
+    // What a "Sign in with" button does: the page navigates the tab.
+    await tab.evaluate((u) => void (location.href = u), target);
+    await expect.poll(() => tab.url()).toBe(target);
+    expect(await facet.api("getTabContainer", await facet.tabIdOf(tab))).toBe(
+      A.id,
+    );
+
+    // The user types the address: the rule applies.
+    const moved = await followReplacement(facet, tab, () =>
+      go(tab, at("cdn.localhost", "/whoami?typed=1")),
+    );
+    expect(await facet.api("getTabContainer", await facet.tabIdOf(moved))).toBe(
+      W.id,
+    );
+  });
+
+  test("a single sign-on provider's cookies are cleared from the container when the tab that visited it closes", async ({
+    facet,
+  }) => {
+    const A = await facet.container("A");
+    const W = await facet.container("Work");
+    await facet.api("setDomainRule", {
+      domain: "cdn.localhost",
+      action: "always",
+      containerId: W.id,
+      sso: "tab",
+    });
+    const hostCookies = async () =>
+      (await facet.api<Array<{ domain: string }>>("getJar", A.id)).filter((c) =>
+        c.domain.endsWith("cdn.localhost"),
+      );
+    const tab = await facet.openIn(A.name, at("b.localhost", "/whoami"));
+    const login = at("cdn.localhost", "/login?user=provider&next=/whoami");
+    await tab.evaluate((u) => void (location.href = u), login);
+    await expect.poll(() => tab.url()).toContain("/whoami");
+    await expect
+      .poll(async () => (await hostCookies()).length)
+      .toBeGreaterThan(0);
+    // Back to the shop: leaving the provider is not closing the tab.
+    await tab.evaluate(
+      (u) => void (location.href = u),
+      at("b.localhost", "/whoami?back=1"),
+    );
+    await expect.poll(() => tab.url()).toContain("back=1");
+    expect(await hostCookies()).not.toEqual([]);
+    await tab.close();
+    await expect.poll(hostCookies, { timeout: 10_000 }).toEqual([]);
+  });
+
   test('"ask": the choose page opens; choosing and remembering turns it into an "always" rule', async ({
     facet,
   }) => {
