@@ -124,13 +124,12 @@ test.describe("domain rules", () => {
     expect(await facet.api("getTabContainer", await facet.tabIdOf(tab))).toBe(
       W.id,
     );
-    // Another site without a rule: the tab is replaced by a plain one.
-    const out = await followReplacement(facet, tab, () =>
-      go(tab, at("sso.localhost", "/whoami?via=fallback")),
-    );
-    expect(
-      await facet.api("getTabContainer", await facet.tabIdOf(out)),
-    ).toBeNull();
+    // Another site without a rule: the tab leaves its container where it stands.
+    const out = tab;
+    await go(out, at("sso.localhost", "/whoami?via=fallback"));
+    await expect
+      .poll(async () => facet.api("getTabContainer", await facet.tabIdOf(out)))
+      .toBeNull();
     // A plain tab stays plain on sites without a rule.
     await go(out, at("cdn.localhost", "/whoami"));
     expect(
@@ -143,6 +142,95 @@ test.describe("domain rules", () => {
     expect(await facet.api("getTabContainer", await facet.tabIdOf(ruled))).toBe(
       P.id,
     );
+  });
+
+  test('a tab that "*" takes out of its container keeps its history: Back leads to the page it left, in the container', async ({
+    facet,
+  }) => {
+    const A = await facet.container("A");
+    // The real profile is logged in to both sites, the container to the first one.
+    const real = await facet.plain(
+      at("a.localhost", "/login?user=real-a&next=/whoami"),
+    );
+    await go(real, at("b.localhost", "/login?user=real-b&next=/whoami"));
+    const tab = await facet.openIn(
+      A.name,
+      at("a.localhost", "/login?user=searcher&next=/whoami?q=lapland"),
+    );
+    await expect(tab.locator("#user")).toHaveText("searcher");
+    await facet.api("setDomainRule", {
+      domain: "a.localhost",
+      action: "always",
+      containerId: A.id,
+    });
+    await facet.api("setDomainRule", { domain: "*", action: "plain" });
+    const tabId = await facet.tabIdOf(tab);
+    const search = tab.url();
+    const length = await tab.evaluate(() => {
+      window.addEventListener("pagehide", () =>
+        navigator.sendBeacon("/whoami?bye=1"),
+      );
+      return history.length;
+    });
+    await facet.clearLog();
+
+    await tab.evaluate(
+      (u) => void (location.href = u),
+      at("b.localhost", "/whoami?via=result"),
+    );
+    // The same tab, now the real profile's, one history entry further.
+    await expect(tab.locator("#user")).toHaveText("real-b", {
+      timeout: 10_000,
+    });
+    expect(await facet.api("getTabContainer", tabId)).toBeNull();
+    expect(await facet.tabIdOf(tab)).toBe(tabId);
+    expect(await tab.evaluate(() => history.length)).toBe(length + 1);
+    // What the search page sent as it went away left as the container.
+    const container = (
+      await facet.api<Array<{ name: string; value: string; domain: string }>>(
+        "getJar",
+        A.id,
+      )
+    ).find((c) => c.name === "sid" && c.domain.endsWith("a.localhost"))!;
+    const bye = (await facet.serverLog()).filter((e) =>
+      e.path.includes("bye=1"),
+    );
+    expect(bye).toHaveLength(1);
+    expect(bye[0]!.cookie).toContain(`sid=${container.value}`);
+
+    const back = await followReplacement(facet, tab, () =>
+      tab.evaluate(() => history.back()),
+    );
+    expect(back.url()).toBe(search);
+    await expect(back.locator("#user")).toHaveText("searcher");
+    expect(await facet.api("getTabContainer", await facet.tabIdOf(back))).toBe(
+      A.id,
+    );
+  });
+
+  test("a tab whose window a container page can still hold leaves its container as a fresh tab", async ({
+    facet,
+  }) => {
+    const A = await facet.container("A");
+    const parent = await facet.openIn(A.name, at("a.localhost", "/whoami"));
+    const opened = facet.ctx.waitForEvent("page");
+    await parent.evaluate(
+      (u) => void ((window as any).w = window.open(u)),
+      at("a.localhost", "/whoami?child=1"),
+    );
+    const child = await opened;
+    await expect.poll(() => child.url()).toContain("child=1");
+    await facet.api("setDomainRule", { domain: "*", action: "plain" });
+    const out = await followReplacement(facet, child, () =>
+      child.evaluate(
+        (u) => void (location.href = u),
+        at("b.localhost", "/whoami"),
+      ),
+    );
+    expect(
+      await facet.api("getTabContainer", await facet.tabIdOf(out)),
+    ).toBeNull();
+    expect(await parent.evaluate(() => (window as any).w.closed)).toBe(true);
   });
 
   test('the "*" rule "always": sites without a rule open in its container; without "*" nothing changes', async ({
@@ -241,13 +329,11 @@ test.describe("domain rules", () => {
       domain: "b.localhost",
       action: "plain",
     });
-    const tab = await facet.openIn(W.name, at("a.localhost", "/whoami"));
-    const out = await followReplacement(facet, tab, () =>
-      go(tab, at("b.localhost", "/whoami")),
-    );
-    expect(
-      await facet.api("getTabContainer", await facet.tabIdOf(out)),
-    ).toBeNull();
+    const out = await facet.openIn(W.name, at("a.localhost", "/whoami"));
+    await go(out, at("b.localhost", "/whoami"));
+    await expect
+      .poll(async () => facet.api("getTabContainer", await facet.tabIdOf(out)))
+      .toBeNull();
     // Still the site's own rule on the next page of it: nothing moves it back.
     await go(out, at("b.localhost", "/whoami?again=1"));
     expect(
@@ -392,6 +478,73 @@ test.describe("domain rules", () => {
         { timeout: 15_000 },
       )
       .toBe(W.id);
+    expect(
+      await facet.api("getTabContainer", await facet.tabIdOf(parent)),
+    ).toBe(A.id);
+  });
+
+  test('a tab a container page opens without window features is judged by the site\'s rule and by "*": a link, a window.open, a page that forwards itself', async ({
+    facet,
+  }) => {
+    const A = await facet.container("A");
+    const W = await facet.container("Work");
+    await facet.api("setDomainRule", {
+      domain: "a.localhost",
+      action: "always",
+      containerId: A.id,
+    });
+    await facet.api("setDomainRule", {
+      domain: "cdn.localhost",
+      action: "always",
+      containerId: W.id,
+    });
+    await facet.api("setDomainRule", { domain: "*", action: "plain" });
+    const containerAt = async (url: string) => {
+      const found = facet.ctx.pages().filter((page) => page.url() === url);
+      if (found.length !== 1) return `${found.length} tabs`;
+      facet.adopt(found[0]!);
+      return facet.api("getTabContainer", await facet.tabIdOf(found[0]!));
+    };
+    const settles = (url: string, container: string | null) =>
+      expect
+        .poll(() => containerAt(url).catch(String), { timeout: 15_000 })
+        .toBe(container);
+    const link = (to: string) =>
+      at("a.localhost", `/link?target=_blank&to=${encodeURIComponent(to)}`);
+
+    const parent = await facet.openIn(
+      A.name,
+      link(at("b.localhost", "/whoami?via=link")),
+    );
+    await parent.click("#go");
+    await settles(at("b.localhost", "/whoami?via=link"), null);
+
+    await go(parent, link(at("cdn.localhost", "/whoami?via=ruled")));
+    await parent.click("#go");
+    await settles(at("cdn.localhost", "/whoami?via=ruled"), W.id);
+
+    await parent.evaluate(
+      (u) => void window.open(u),
+      at("b.localhost", "/whoami?via=open"),
+    );
+    await settles(at("b.localhost", "/whoami?via=open"), null);
+
+    // An image result: the tab opens at the page's own site, which then forwards itself to the real one.
+    const opened = facet.ctx.waitForEvent("page");
+    await parent.evaluate(
+      (u) => void window.open(u),
+      at("a.localhost", "/whoami?via=imgres"),
+    );
+    const child = await opened;
+    await settles(at("a.localhost", "/whoami?via=imgres"), A.id);
+    await child
+      .evaluate(
+        (u) => void location.replace(u),
+        at("b.localhost", "/whoami?via=forwarded"),
+      )
+      .catch(() => {}); // the tab closes under the navigation
+    await settles(at("b.localhost", "/whoami?via=forwarded"), null);
+
     expect(
       await facet.api("getTabContainer", await facet.tabIdOf(parent)),
     ).toBe(A.id);

@@ -24,6 +24,7 @@ import {
 } from "./tab-groups";
 import { TabReopener } from "./tab-reopener";
 import { retryWhileDragging } from "./tab-retry";
+import { WindowLinks } from "./window-links";
 
 /** Message to the title-prefix content script of a container tab. */
 export const RENAMED_MESSAGE = "facet/renamed";
@@ -47,6 +48,7 @@ export class Extras {
   readonly rules: RuleStore;
   private readonly sso: SsoSessions;
   readonly exemptions: ExemptionManager;
+  private readonly windowLinks: WindowLinks;
   readonly groups: TabGroupProjection;
   readonly badges: BadgeIndicator;
   readonly engine: DomainRuleEngine;
@@ -104,6 +106,7 @@ export class Extras {
       () => new Set(facet.containers.list().map((c) => c.id)),
     );
     this.exemptions = new ExemptionManager(session);
+    this.windowLinks = new WindowLinks(session);
     this.sso = new SsoSessions({
       rules: () => this.rules.all(),
       containerOf: (tabId) => facet.getTabContainer(tabId),
@@ -165,6 +168,15 @@ export class Extras {
         this.saved.willMove(tabId);
         await b.tabs.remove(tabId).catch(() => {});
         return newTabId;
+      },
+      canLeaveInPlace: (tabId) => !this.windowLinks.has(tabId),
+      leaveInPlace: async ({ tabId, url, transitionType }, onLeft) => {
+        await facet.assignTab(tabId, null);
+        onLeft();
+        // A reload keeps the history entry, but would send a form again.
+        if (transitionType === "form_submit")
+          await b.tabs.update(tabId, { url });
+        else await b.tabs.reload(tabId);
       },
       navigate: async (tabId, url) => {
         // A rule moving a tab: no service worker of the target may answer the repeated navigation.
@@ -281,6 +293,7 @@ export class Extras {
       await Promise.all([
         this.settings.load(),
         this.exemptions.load(),
+        this.windowLinks.load(),
         this.groups.load(),
         this.rules.load(),
         this.usage.load((id) => this.facet.containers.get(id) !== undefined),
@@ -372,6 +385,14 @@ export class Extras {
           void this.badges.apply(event.tabId);
           void this.mark.refresh(event.tabId);
         });
+        break;
+      case "link-opened":
+        // After tab-assigned and before the tab navigates: the placement is the link's, not a deliberate one.
+        this.engine.noteChildOfContainerTab(
+          event.tabId,
+          event.openerTabId,
+          Promise.resolve(false),
+        );
         break;
       case "tab-unassigned":
         // Synchronous, like tab-assigned: a tab taken out of every container is out of its parent's hands.
@@ -552,6 +573,23 @@ export class Extras {
     }
   }
 
+  /** `webNavigation.onCommitted` of a main frame: a tab a rule takes out of its container leaves it now. */
+  async handleCommitted(details: {
+    tabId: number;
+    frameId: number;
+    url: string;
+    transitionType?: string;
+  }): Promise<void> {
+    if (details.frameId !== 0) return;
+    await this.facet.ready;
+    await this.ready;
+    try {
+      await this.engine.handleCommitted(details);
+    } catch (error) {
+      this.facet.log("error", "domain rule failed", String(error));
+    }
+  }
+
   /** `webNavigation.onCommitted` of a main frame: a tab on a sign-in provider's site is noted for its cleaning. */
   handleSsoCommitted(details: { frameId: number; tabId: number; url: string }) {
     if (details.frameId !== 0) return;
@@ -582,6 +620,7 @@ export class Extras {
     sourceTabId: number;
     tabId: number;
   }): void {
+    this.windowLinks.add(details.sourceTabId, details.tabId);
     // Known at once, so the first navigation of the tab can wait for it: a link's tab is judged like any other, a popup is not.
     const popup = this.b.tabs
       .get(details.tabId)
@@ -656,6 +695,7 @@ export class Extras {
         this.saved.tabRemoved(tabId, info.isWindowClosing === true, at),
       );
     this.exemptions.forget(tabId);
+    this.windowLinks.forget(tabId);
     this.engine.forgetTab(tabId);
     this.sso.closed(tabId);
     this.mark.forget(tabId);
