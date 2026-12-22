@@ -1,6 +1,6 @@
 import { browser } from "wxt/browser";
 
-import { type ContainerId, ruleKeyOf } from "../core";
+import { type ContainerId, ruleKeyOf, sleep } from "../core";
 import type { StorageAreaLike } from "../engine/storage/storage-area";
 import { BridgeConsentStore } from "./bridge/consent";
 import { hasNativeMessaging } from "./bridge/native-permission";
@@ -32,6 +32,12 @@ export const RENAMED_MESSAGE = "facet/renamed";
 export const GROUP_SWEEP_ALARM = "splitsession-group-sweep";
 /** The sweep after the worker starts waits this long, so the tabs Chrome restores and the restore's decisions come first. */
 const START_SWEEP_DELAY_MS = 1_500;
+
+/**
+ * Chrome reports session rules as updated slightly before requests go by them (`stale-detector.ts`): a tab that left its
+ * container loads its page again this long after.
+ */
+const RULES_LAG_MS = 100;
 
 /** `chrome.storage.local` key: sign-in sessions that may still hold a provider's cookies (see `SsoSessions`). */
 const SSO_DIRTY_KEY = "ssoDirty";
@@ -171,8 +177,13 @@ export class Extras {
       },
       canLeaveInPlace: (tabId) => !this.windowLinks.has(tabId),
       leaveInPlace: async ({ tabId, url, transitionType }, onLeft) => {
+        // Out of the container's group first: the group guard would take a plain tab in it back into the container.
+        const containerId = facet.getTabContainer(tabId);
+        if (containerId !== null)
+          await this.groups.tabUnassigned(tabId, containerId);
         await facet.assignTab(tabId, null);
         onLeft();
+        await sleep(RULES_LAG_MS);
         // A reload keeps the history entry, but would send a form again.
         if (transitionType === "form_submit")
           await b.tabs.update(tabId, { url });

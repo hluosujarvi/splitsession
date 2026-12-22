@@ -471,7 +471,10 @@ test.describe("domain rules", () => {
             if (page === parent || page.isClosed()) continue;
             if (!page.url().includes("/whoami")) continue;
             facet.adopt(page);
-            return facet.api("getTabContainer", await facet.tabIdOf(page));
+            // The form's own tab may close under the question.
+            const tabId = await facet.tabIdOf(page).catch(() => null);
+            if (tabId === null) continue;
+            return facet.api("getTabContainer", tabId);
           }
           return null;
         },
