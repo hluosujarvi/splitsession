@@ -37,7 +37,9 @@ test.describe("clearing the cookies of a container", () => {
     await popup.getByTestId("clear-cookies").click();
     const dialog = popup.getByRole("alertdialog");
     await expect(dialog).toContainText(`Clear the cookies of “${A.name}”?`);
-    await expect(dialog).toContainText(String(before));
+    await expect(dialog).toContainText(
+      before === 1 ? "The cookie of this container" : `All ${before} cookies`,
+    );
     // Cancel: nothing happens.
     await dialog.getByRole("button", { name: "Cancel" }).click();
     expect(await jarSize(facet, A.id)).toBe(before);
