@@ -126,12 +126,14 @@ test.describe("domain rules", () => {
     );
     // Another site without a rule: the tab leaves its container where it stands.
     const out = tab;
+    const tabId = await facet.tabIdOf(out);
     await go(out, at("sso.localhost", "/whoami?via=fallback"));
-    await expect
-      .poll(async () => facet.api("getTabContainer", await facet.tabIdOf(out)))
-      .toBeNull();
-    // A plain tab stays plain on sites without a rule.
+    await expect.poll(() => facet.api("getTabContainer", tabId)).toBeNull();
+    // The user may go on before the page is back: the tab ends up there. A plain tab stays plain on sites without a rule.
     await go(out, at("cdn.localhost", "/whoami"));
+    await expect
+      .poll(() => out.url(), { timeout: 10_000 })
+      .toBe(at("cdn.localhost", "/whoami"));
     expect(
       await facet.api("getTabContainer", await facet.tabIdOf(out)),
     ).toBeNull();
@@ -206,6 +208,61 @@ test.describe("domain rules", () => {
     expect(await facet.api("getTabContainer", await facet.tabIdOf(back))).toBe(
       A.id,
     );
+  });
+
+  test("a page that loaded in the container before its tab left never sends a request as the real profile", async ({
+    facet,
+  }) => {
+    const A = await facet.container("A");
+    // Both the real profile and the container are logged in to the site the tab goes to.
+    const real = await facet.plain(
+      at("b.localhost", "/login?user=real&next=/whoami"),
+    );
+    await expect(real.locator("#user")).toHaveText("real");
+    const tab = await facet.openIn(
+      A.name,
+      at("b.localhost", "/login?user=contained&next=/whoami"),
+    );
+    await expect(tab.locator("#user")).toHaveText("contained");
+    await go(tab, at("a.localhost", "/whoami"));
+    const sid = (
+      await facet.api<Array<{ name: string; value: string; domain: string }>>(
+        "getJar",
+        A.id,
+      )
+    ).find((c) => c.name === "sid" && c.domain.endsWith("b.localhost"))!.value;
+    await facet.api("setDomainRule", { domain: "*", action: "plain" });
+    // Every document of the site keeps asking, and once more as it goes away.
+    await tab.addInitScript(() => {
+      if (!location.hostname.startsWith("b.")) return;
+      const doc = Math.random().toString(36).slice(2);
+      const ask = () => void fetch(`/whoami?doc=${doc}`).catch(() => {});
+      ask();
+      setInterval(ask, 5);
+      addEventListener("pagehide", () =>
+        navigator.sendBeacon(`/whoami?doc=${doc}&bye=1`),
+      );
+    });
+    await facet.clearLog();
+    await tab.evaluate(
+      (u) => void (location.href = u),
+      at("b.localhost", "/whoami?via=result"),
+    );
+    await expect(tab.locator("#user")).toHaveText("real", { timeout: 10_000 });
+    await new Promise((r) => setTimeout(r, 300));
+
+    const docs = new Map<string, Set<string>>();
+    for (const e of await facet.serverLog()) {
+      const doc = /[?&]doc=(\w+)/.exec(e.path)?.[1];
+      if (doc === undefined) continue;
+      const who = e.cookie.includes(`sid=${sid}`) ? "container" : "real";
+      docs.set(doc, (docs.get(doc) ?? new Set()).add(who));
+    }
+    // One document per identity, and none that was both.
+    expect([...docs.values()].map((who) => [...who].join("+")).sort()).toEqual([
+      "container",
+      "real",
+    ]);
   });
 
   test("a tab whose window a container page can still hold leaves its container as a fresh tab", async ({
@@ -330,15 +387,13 @@ test.describe("domain rules", () => {
       action: "plain",
     });
     const out = await facet.openIn(W.name, at("a.localhost", "/whoami"));
+    const tabId = await facet.tabIdOf(out);
     await go(out, at("b.localhost", "/whoami"));
-    await expect
-      .poll(async () => facet.api("getTabContainer", await facet.tabIdOf(out)))
-      .toBeNull();
+    await expect.poll(() => facet.api("getTabContainer", tabId)).toBeNull();
     // Still the site's own rule on the next page of it: nothing moves it back.
     await go(out, at("b.localhost", "/whoami?again=1"));
-    expect(
-      await facet.api("getTabContainer", await facet.tabIdOf(out)),
-    ).toBeNull();
+    await expect.poll(() => out.url()).toContain("again=1");
+    expect(await facet.api("getTabContainer", tabId)).toBeNull();
   });
 
   test('a popup of a container page that is in no container is judged by "*" after the grace period', async ({
@@ -553,6 +608,33 @@ test.describe("domain rules", () => {
     ).toBe(A.id);
   });
 
+  test('"ask" in a tab a link opened asks once: choosing the container it is already in opens the site there', async ({
+    facet,
+  }) => {
+    const A = await facet.container("A");
+    const target = at("b.localhost", "/whoami?ask=link");
+    const parent = await facet.openIn(
+      A.name,
+      at("a.localhost", `/link?target=_blank&to=${encodeURIComponent(target)}`),
+    );
+    await facet.api("setDomainRule", { domain: "b.localhost", action: "ask" });
+    const opened = facet.ctx.waitForEvent("page");
+    await parent.click("#go");
+    const tab = await opened;
+    facet.adopt(tab);
+    await expect.poll(() => tab.url()).toContain(ext("choose.html"));
+    await tab
+      .getByTestId("choose-container")
+      .filter({ hasText: A.name })
+      .click();
+    await expect.poll(() => tab.url()).toBe(target);
+    await new Promise((r) => setTimeout(r, 1_500)); // a second question would have come by now
+    expect(tab.url()).toBe(target);
+    expect(await facet.api("getTabContainer", await facet.tabIdOf(tab))).toBe(
+      A.id,
+    );
+  });
+
   test("a server redirect of a container tab to a ruled site is judged: the tab moves into the rule's container", async ({
     facet,
   }) => {
@@ -637,6 +719,7 @@ test.describe("domain rules", () => {
       .poll(async () => (await hostCookies()).length)
       .toBeGreaterThan(0);
     // Back to the shop: leaving the provider is not closing the tab.
+    await expect(tab.locator("#user")).toHaveText("provider"); // the redirect has landed
     await tab.evaluate(
       (u) => void (location.href = u),
       at("b.localhost", "/whoami?back=1"),
@@ -714,6 +797,7 @@ test.describe("domain rules", () => {
       at("cdn.localhost", "/login?user=provider&next=/whoami"),
     );
     await expect.poll(jar).toBeGreaterThan(0);
+    await expect(tab.locator("#user")).toHaveText("provider"); // the redirect has landed
     await tab.evaluate(
       (u) => void (location.href = u),
       at("b.localhost", "/whoami?back=1"),

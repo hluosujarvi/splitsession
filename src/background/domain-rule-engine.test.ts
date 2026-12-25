@@ -10,6 +10,8 @@ function setup(rules: DomainRule[]) {
   /** Tabs no other window has a reference to: they may leave their container where they stand. */
   const unlinked = new Set<number>();
   let nextTabId = 100;
+  /** Where a tab went while it was leaving: before (`in`) or after it was out of its container. */
+  const instead = new Map<number, { url: string; still: "in" | "out" }>();
   const events: string[] = [];
   const exemptions = new ExemptionManager(new MemoryStorageArea());
   let clock = 1_000;
@@ -32,10 +34,14 @@ function setup(rules: DomainRule[]) {
       return fresh;
     },
     canLeaveInPlace: (tabId) => unlinked.has(tabId),
-    leaveInPlace: async ({ tabId, url }, onLeft) => {
+    leaveInPlace: async (tabId, url, onLeft) => {
+      const shown = instead.get(tabId);
+      if (shown?.still === "out") tabs.set(tabId, null);
+      if (shown !== undefined) return shown.url;
       events.push(`leave ${tabId} ${url}`);
       tabs.set(tabId, null);
       onLeft();
+      return null;
     },
     navigate: async (tabId, url) =>
       void events.push(`navigate ${tabId} ${url}`),
@@ -51,6 +57,7 @@ function setup(rules: DomainRule[]) {
   return {
     tabs,
     unlinked,
+    instead,
     events,
     exemptions,
     engine,
@@ -229,6 +236,31 @@ describe("DomainRuleEngine", () => {
       expect(events).toEqual(["replace 2 -> 100 null https://example.com/"]);
     });
 
+    it("`ask` asks once: a choice of the parent's container counts like any other", async () => {
+      const { nav, events, tabs, engine, exemptions } = setup([ask]);
+      tabs.set(1, "home");
+      engine.noteChildOfContainerTab(2, 1, link);
+      tabs.set(2, "home");
+      expect(await nav(2, "https://www.reddit.com/")).toBe("asked");
+      await engine.noteChoice(2);
+      exemptions.markSite(2, "home", "reddit.com");
+      expect(await nav(2, "https://www.reddit.com/")).toBe("skipped");
+      expect(events).toHaveLength(1);
+    });
+
+    it("a choice does not take a popup window from its parent", async () => {
+      const { nav, events, tabs, engine, tick } = setup([
+        { domain: "*", action: "plain" },
+      ]);
+      tabs.set(1, "home");
+      engine.noteChildOfContainerTab(2, 1);
+      tabs.set(2, "home");
+      tick(60_000);
+      await engine.noteChoice(2);
+      expect(await nav(2, "https://sso.example/")).toBe("skipped");
+      expect(events).toEqual([]);
+    });
+
     it("a popup window is still not judged in its first moments", async () => {
       const { nav, events, tabs, engine } = setup([always]);
       tabs.set(1, "home");
@@ -291,6 +323,17 @@ describe("DomainRuleEngine", () => {
       expect(events).toEqual([]);
       // The next navigation of the tab is judged again.
       expect(await nav(2, "https://github.com/")).toBe("moved");
+    });
+
+    it("to a site that opens outside containers takes the tab out: its page has committed already", async () => {
+      const { nav, events, tabs, unlinked, engine } = setup([
+        { domain: "example.com", action: "plain" },
+      ]);
+      tabs.set(2, "home");
+      unlinked.add(2);
+      expect(await nav(2, "https://a.example/")).toBe("skipped");
+      await engine.handleServerRedirect(toWork("https://example.com/"));
+      expect(events).toEqual(["leave 2 https://example.com/"]);
     });
 
     it("is judged when the navigation it belongs to was not exempt", async () => {
@@ -388,6 +431,42 @@ describe("DomainRuleEngine", () => {
         expect(await nav(1, "https://example.com/")).toBe("skipped");
         await engine.handleCommitted(at("https://example.com/"));
         expect(events).toHaveLength(1);
+      });
+
+      it("is replaced by a fresh tab when its page could not be taken out, at the address it shows", async () => {
+        const { nav, events, tabs, unlinked, instead, engine } = setup([plain]);
+        tabs.set(1, "home");
+        unlinked.add(1);
+        instead.set(1, { url: "https://example.com/login", still: "in" });
+        await nav(1, "https://example.com/");
+        await engine.handleCommitted(at("https://example.com/"));
+        expect(events).toEqual([
+          "replace 1 -> 100 null https://example.com/login",
+        ]);
+      });
+
+      it("goes where the user went on to while it was leaving, by the rules of that site", async () => {
+        const { nav, events, tabs, unlinked, instead, engine } = setup([
+          always,
+          plain,
+        ]);
+        for (const [tabId, shown] of [
+          [1, "https://example.org/"],
+          [2, "https://github.com/"],
+        ] as const) {
+          tabs.set(tabId, "home");
+          unlinked.add(tabId);
+          await nav(tabId, "https://example.com/");
+          instead.set(tabId, { url: shown, still: "out" });
+          await engine.handleCommitted({
+            ...at("https://example.com/"),
+            tabId,
+          });
+        }
+        expect(events).toEqual([
+          "navigate 1 https://example.org/",
+          "replace 2 -> 100 work https://github.com/",
+        ]);
       });
 
       it("stays when a redirect led back to a site of its container, or another navigation took over", async () => {
