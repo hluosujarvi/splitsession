@@ -17,7 +17,7 @@ import { blankPage, replaceAddress, watchNavigation } from "./leave-in-place";
 import { RuleStore } from "./rule-store";
 import { SavedTabsRecorder, type SeenTab } from "./saved-tabs-recorder";
 import { SettingsStore } from "./settings-store";
-import { SsoSessions } from "./sso-sessions";
+import { type SsoProgress, SsoSessions } from "./sso-sessions";
 import {
   TabGroupProjection,
   type TabGroupsLike,
@@ -34,14 +34,16 @@ export const GROUP_SWEEP_ALARM = "splitsession-group-sweep";
 /** The sweep after the worker starts waits this long, so the tabs Chrome restores and the restore's decisions come first. */
 const START_SWEEP_DELAY_MS = 1_500;
 
+/** `chrome.storage.local` key: sign-in sessions that may still hold a provider's cookies (see `SsoSessions`). */
+const SSO_DIRTY_KEY = "ssoDirty";
+/** `chrome.storage.session` key: `SsoProgress`. */
+const SSO_PROGRESS_KEY = "ssoProgress";
+
 /**
  * Chrome reports session rules as updated slightly before requests go by them (`stale-detector.ts`): a tab that left its
  * container loads its page again this long after.
  */
 const RULES_LAG_MS = 100;
-
-/** `chrome.storage.local` key: sign-in sessions that may still hold a provider's cookies (see `SsoSessions`). */
-const SSO_DIRTY_KEY = "ssoDirty";
 
 /**
  * Stage C: everything around the isolation engine that users see: settings, domain rules, tab-group projection and
@@ -54,6 +56,7 @@ export class Extras {
   readonly bridgeConsent: BridgeConsentStore | null;
   readonly rules: RuleStore;
   private readonly sso: SsoSessions;
+  private ssoReady: Promise<void> = Promise.resolve();
   readonly exemptions: ExemptionManager;
   private readonly windowLinks: WindowLinks;
   readonly groups: TabGroupProjection;
@@ -117,17 +120,26 @@ export class Extras {
     this.sso = new SsoSessions({
       rules: () => this.rules.all(),
       containerOf: (tabId) => facet.getTabContainer(tabId),
-      tabsOf: (containerId) => facet.tabs.tabsOf(containerId),
+      // A tab that waits for the user's choice after a restart may be one of this container.
+      tabsOf: (containerId) => [
+        ...facet.tabs.tabsOf(containerId),
+        ...facet.restore.heldIds(containerId),
+      ],
       clearSite: async (containerId, site) => {
         const jar = facet.containers.jar(containerId);
         const removed = jar.removeSite(site);
-        if (removed === 0) return;
-        facet.containers.touchJar(containerId);
-        if (facet.tabs.tabsOf(containerId).length > 0)
-          await facet.rules.invalidate(containerId);
-        facet.log(
-          "info",
-          `sign-in provider ${site}: ${removed} cookies cleared from container ${containerId}`,
+        if (removed > 0) {
+          facet.containers.touchJar(containerId);
+          await facet.containers.flush(); // the browser may be closing: before the session is no longer noted
+          facet.log(
+            "info",
+            `sign-in provider ${site}: ${removed} cookies cleared from container ${containerId}`,
+          );
+        }
+        // Also when the jar has none: the last try may have left the old rules in place.
+        return (
+          facet.tabs.tabsOf(containerId).length === 0 ||
+          (await facet.rules.invalidate(containerId))
         );
       },
       loadDirty: async () => {
@@ -137,6 +149,11 @@ export class Extras {
           : [];
       },
       saveDirty: (keys) => local.set({ [SSO_DIRTY_KEY]: keys }),
+      loadProgress: async () =>
+        ((await session.get(SSO_PROGRESS_KEY))[SSO_PROGRESS_KEY] as
+          SsoProgress | undefined) ?? null,
+      saveProgress: (progress) => session.set({ [SSO_PROGRESS_KEY]: progress }),
+      now: () => Date.now(),
       setTimer: (run, ms) => setTimeout(run, ms),
       clearTimer: (timer) => clearTimeout(timer as number),
     });
@@ -316,11 +333,20 @@ export class Extras {
         this.rules.load(),
         this.usage.load((id) => this.facet.containers.get(id) !== undefined),
       ]);
+      this.engine.restoreChildren();
       this.started = true;
-      await this.sso.start(
-        (await this.b.tabs.query({}).catch(() => []))
-          .filter((t) => t.id !== undefined && t.url !== undefined)
-          .map((t) => ({ id: t.id!, url: t.url! })),
+      // After an update the container tabs go back in first: a sign-in may be under way in one.
+      this.ssoReady = this.facet
+        .settled()
+        .then(async () =>
+          this.sso.start(
+            (await this.b.tabs.query({}))
+              .filter((t) => t.id !== undefined && t.url !== undefined)
+              .map((t) => ({ id: t.id!, url: t.url! })),
+          ),
+        );
+      this.ssoReady.catch((error) =>
+        this.facet.log("error", "sign-in sessions failed", String(error)),
       );
       void this.menu.rebuild(this.facet.containers.list());
       await this.saved.start();
@@ -397,7 +423,7 @@ export class Extras {
         // follow immediately.
         this.exemptions.markPlacement(event.tabId, event.containerId);
         this.engine.noteTabAssigned(event.tabId, event.containerId);
-        this.sso.containerChanged(event.tabId);
+        this.withSso((sso) => sso.containerChanged(event.tabId));
         void this.ready.then(() => {
           void this.groups.tabAssigned(event.tabId, event.containerId);
           void this.badges.apply(event.tabId);
@@ -415,7 +441,7 @@ export class Extras {
       case "tab-unassigned":
         // Synchronous, like tab-assigned: a tab taken out of every container is out of its parent's hands.
         this.engine.noteTabAssigned(event.tabId, null);
-        this.sso.containerChanged(event.tabId);
+        this.withSso((sso) => sso.containerChanged(event.tabId));
         void this.ready.then(() => {
           this.saved.layoutChanged();
           void this.groups.tabUnassigned(event.tabId, event.containerId);
@@ -425,6 +451,8 @@ export class Extras {
         break;
       case "tab-replaced":
         this.exemptions.move(event.removed, event.added);
+        this.engine.moveTab(event.removed, event.added);
+        this.withSso((sso) => sso.moveTab(event.removed, event.added));
         void this.ready.then(() =>
           this.saved.tabReplaced(event.added, event.removed),
         );
@@ -566,6 +594,7 @@ export class Extras {
     if (details.frameId !== 0) return;
     await this.facet.ready;
     await this.ready;
+    this.withSso((sso) => sso.approaching(details.tabId, details.url));
     try {
       await this.engine.handleBeforeNavigate(details);
     } catch (error) {
@@ -573,64 +602,57 @@ export class Extras {
     }
   }
 
-  /** `webNavigation.onCommitted` of a main frame that a server redirect led to: the redirect's target is judged like a navigation. */
-  async handleServerRedirect(details: {
-    tabId: number;
-    frameId: number;
-    url: string;
-    documentLifecycle?: string;
-    timeStamp?: number;
-  }): Promise<void> {
+  /** `webNavigation.onCommitted` of a main frame: see `DomainRuleEngine.handleLanded`; a provider's session is noted. */
+  async handleLanded(
+    details: {
+      tabId: number;
+      frameId: number;
+      url: string;
+      documentLifecycle?: string;
+      timeStamp?: number;
+    },
+    byUser: boolean,
+    redirected: boolean,
+    back: boolean,
+  ): Promise<void> {
     if (details.frameId !== 0) return;
     await this.facet.ready;
     await this.ready;
+    // Back and Forward start no sign-in: such a page was judged when it was new.
+    const byPage =
+      !back && !this.engine.openedByUser(details, byUser, redirected);
+    this.withSso((sso) => sso.committed(details.tabId, details.url, byPage));
     try {
-      await this.engine.handleServerRedirect(details);
+      await Promise.all([
+        this.engine.handleCommitted(details),
+        this.engine.handleLanded(details, byUser, redirected),
+      ]);
     } catch (error) {
       this.facet.log("error", "domain rule failed", String(error));
     }
   }
 
-  /** `webNavigation.onCommitted` of a main frame: a tab a rule takes out of its container leaves it now. */
-  async handleCommitted(details: {
+  /** `webNavigation.onErrorOccurred` of a main frame: the tab stays where it is, unless another navigation took over. */
+  async handleNavigationError(details: {
     tabId: number;
     frameId: number;
-    url: string;
   }): Promise<void> {
     if (details.frameId !== 0) return;
-    await this.facet.ready;
-    await this.ready;
-    try {
-      await this.engine.handleCommitted(details);
-    } catch (error) {
-      this.facet.log("error", "domain rule failed", String(error));
-    }
+    const tab = await this.b.tabs.get(details.tabId).catch(() => null);
+    if (tab)
+      this.withSso((sso) =>
+        sso.approaching(details.tabId, tab.pendingUrl ?? ""),
+      );
   }
 
-  /** `webNavigation.onCommitted` of a main frame: a tab on a sign-in provider's site is noted for its cleaning. */
-  handleSsoCommitted(details: { frameId: number; tabId: number; url: string }) {
-    if (details.frameId !== 0) return;
-    void this.facet.ready
-      .then(() => this.ready)
-      .then(() => this.sso.committed(details.tabId, details.url));
-  }
-
-  /** `webNavigation.onCommitted` of a main frame the user navigated (typed address, bookmark): sign-in providers' rules apply. */
-  async handleDirectNavigation(details: {
-    tabId: number;
-    frameId: number;
-    url: string;
-    documentLifecycle?: string;
-    timeStamp?: number;
-  }): Promise<void> {
-    if (details.frameId !== 0) return;
-    await this.facet.ready;
-    await this.ready;
-    try {
-      await this.engine.handleDirectNavigation(details);
-    } catch (error) {
-      this.facet.log("error", "domain rule failed", String(error));
-    }
+  /** In the order of the events, once the sessions of the last worker are loaded. */
+  private withSso(run: (sso: SsoSessions) => void): void {
+    void this.ready
+      .then(() => this.ssoReady)
+      .then(
+        () => run(this.sso),
+        () => {}, // logged at the start
+      );
   }
 
   handleCreatedNavigationTarget(details: {
@@ -714,7 +736,10 @@ export class Extras {
     this.exemptions.forget(tabId);
     this.windowLinks.forget(tabId);
     this.engine.forgetTab(tabId);
-    this.sso.closed(tabId);
+    // After what the tab did before it closed: `handleLanded` waits for the same two.
+    void this.facet.ready
+      .then(() => this.ready)
+      .then(() => this.withSso((sso) => sso.closed(tabId)));
     this.mark.forget(tabId);
     this.badges.forget(tabId);
   }

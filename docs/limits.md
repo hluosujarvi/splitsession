@@ -361,14 +361,14 @@ container, try again with other extensions turned off.
   (a plain tab: the real profile; a tab of another container: that container). Its `Set-Cookie` is not imported into the
   new container, and for a plain tab it may reach the real profile's cookie store. The same hole as `#ctr=`. The "ask"
   rule has it too: the page is requested once before the choose page replaces it.
-- A server-side redirect is judged once the redirected page has committed (`webNavigation.onCommitted`, qualifier
-  `server_redirect`): a navigation to `a.com` that is redirected to a ruled `b.com` is moved to `b.com`'s container, only by
-  the site's own rule (not by `*`), only for a tab that is already in a container (a redirect of a plain tab is left alone, so a
-  sign-in chain that starts outside containers, such as an app behind Cloudflare Access, stays in one jar), and not when the navigation that led to the redirect was left alone on purpose (a
-  placement, `#ctr=`, a popup). The first request, to `a.com`, has left from the old container, and so has the one to `b.com`
-  (the move happens after the response has arrived). A single-sign-on flow that redirects a container tab to a site with a
-  rule for another container is cut the same way. Client-side redirects (`location = …`, meta refresh) are new navigations
-  and are judged before the request.
+- Server-side redirects are not judged: a navigation to `a.com` that is redirected to a ruled `b.com` stays where it is,
+  as it may be a step of a sign-in. Two exceptions, both after the page has answered: a tab that a link in a
+  container tab just opened (a link in a plain tab may lead to a sign-in chain outside containers) follows the rule of the site it ends at (not `*`), which is how links on facebook.com work (`l.facebook.com`), and a typed
+  address of a sign-in provider may redirect within the provider's site. An app that opens its sign-in in a new tab
+  through a redirect is cut by an ordinary rule for the provider: mark the provider as one. A link that works only once
+  (a magic link behind a mail tracker) is used up before its tab moves, and may then say that it has expired; if it signed
+  you in, that login is in the container the link was in.
+  Client-side redirects (`location = …`, meta refresh) are new navigations and are judged.
 - A deliberate placement exempts its site: a tab put in a container through the popup, `open.html`, the choose page,
   `#ctr=`, or inherited from a container page (popups) is not moved by a rule on its first navigation,
   nor on further navigations within the same site while it stays in that container. Visiting another site ends the
@@ -377,7 +377,7 @@ container, try again with other extensions turned off.
   judged at all during its first five seconds (and keeps the exemption for its first navigation after that), so an OAuth
   popup and its redirect hops cannot be hijacked into another container. A **tab opened by a link** (`target=_blank`,
   `window.open` without features) is judged like any other: a link from a container page to a ruled site opens in the
-  rule's container, also through a redirector such as `l.facebook.com`. The window type is read when the tab is created;
+  rule's container, also through a redirector such as `l.facebook.com` (see above). The window type is read when the tab is created;
   an OAuth flow in a plain tab that goes through a site with a rule for another container, or with no rule under `*`, is moved.
 - Rules are keyed by registrable domain (eTLD+1); a rule for `github.com` covers `gist.github.com` and cannot be
   narrowed to a subdomain. A site is never moved more than four times in ten seconds (loop guard).
@@ -392,9 +392,15 @@ container, try again with other extensions turned off.
   when the container has no tab left; clear 15 or 60 seconds after the last tab left the provider. Clearing removes the
   provider's cookies (its site and subdomains) from the jar of every container but the rule's own; it does not log the
   provider out (its server session lives on until it expires), and a page that is still open on the provider's site
-  keeps what it has loaded. Sessions that may hold cookies are written down (`ssoDirty`), so a restart of the worker or
-  of the browser settles them at the start: timed and "tab" sessions at once, "container" sessions if the container has
-  no tab.
+  keeps what it has loaded. A visit you
+  start yourself (a typed address, a tab opened in that container for it) does not count as a sign-in, but once a page has
+  taken a tab to the provider, everything of the provider in that container is cleared, also a second account of yours:
+  use "keep the session" for a provider you have one of. A provider that signs you in without showing a page (a redirect
+  there and straight back), or that is only embedded in a page, is not noticed, so its cookies stay. A restart of the
+  worker changes nothing, except that a wait of 15 or 60 seconds it slept through ends when it wakes. A return
+  to the provider ends the wait when it starts at the provider's own address, not when another site redirects there. After a restart of
+  the browser or an update of SplitSession, a session is cleared once the container's tabs of that moment are closed
+  ("tab", "container"), or 15 or 60 seconds later.
 - Rules for a container that is deleted are deleted with it.
 - **The `*` rule** (optional, one, always applied last, only when the site has no rule of its own) opens every other site in
   a container or outside containers (`plain`), so a container tab that goes anywhere else is moved like
