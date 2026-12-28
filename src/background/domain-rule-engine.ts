@@ -215,7 +215,7 @@ export class DomainRuleEngine {
   /**
    * Did the user open this page (typed address, bookmark, a tab put in its container for it), and not another page?
    * `byUser` is what Chrome says of the navigation. After a server redirect that holds only within the site
-   * (`google.com` -> `www.google.com`); from another site it is a step of a sign-in.
+   * (`google.com` -> `www.google.com`) or between two providers of one container; from another site it is a step of a sign-in.
    */
   openedByUser(
     { tabId, url }: NavigationDetails,
@@ -224,10 +224,15 @@ export class DomainRuleEngine {
   ): boolean {
     const site = ruleKeyOf(url);
     if (site === null) return false;
-    const from = this.started.get(tabId);
+    const started = this.started.get(tabId);
+    const from = started === undefined ? null : ruleKeyOf(started);
+    const rules = this.deps.rules();
+    const rule = findRule(rules, url);
+    const sameProvider = (r: DomainRule) =>
+      r.sso && r.domain === from && r.containerId === rule?.containerId;
     if (
       byUser &&
-      (!redirected || (from !== undefined && ruleKeyOf(from) === site))
+      (!redirected || from === site || (rule?.sso && rules.some(sameProvider)))
     )
       return true;
     return this.exemptions.isPlaced(tabId, this.deps.containerOf(tabId), site);
@@ -338,10 +343,12 @@ export class DomainRuleEngine {
     // The placement that gave a link's tab its parent's container is not a deliberate choice about the site it goes to.
     const inherited =
       child !== undefined && inParentsContainer && !childOfPopup;
-    const exempt = this.exemptions.check(tabId, current, site) && !inherited;
     const rule = findRule(this.deps.rules(), url);
-    if (!rule || exempt) return "skipped";
-    if (rule.sso && !direct) return "skipped";
+    // A page may have sent the tab to the provider: it comes back to a site that keeps its exemption.
+    const signIn = rule?.sso !== undefined && !direct;
+    const exempt =
+      this.exemptions.check(tabId, current, site, signIn) && !inherited;
+    if (!rule || exempt || signIn) return "skipped";
     // The fallback rule leaves a popup window alone for as long as it stays in its parent's container: a login in it
     // takes longer than the grace period, and replacing the popup would cut its `window.opener`.
     if (inParentsContainer && childOfPopup && isFallbackRule(rule))

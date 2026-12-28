@@ -1147,4 +1147,60 @@ test.describe("domain rules", () => {
     ).toBe(true);
     expect(await facet.api("removeDomainRule", "reddit.com")).toBe(false);
   });
+
+  for (const action of ["always", "ask"] as const)
+    test(`a sign-in that comes back by script ends where the user opened the site, against its "${action}" rule`, async ({
+      facet,
+    }) => {
+      const A = await facet.container("A");
+      const W = await facet.container("Work");
+      await facet.api("setDomainRule", {
+        domain: "a.localhost",
+        action,
+        ...(action === "always" ? { containerId: W.id } : {}),
+      });
+      await facet.api("setDomainRule", {
+        domain: "sso.localhost",
+        action: "always",
+        containerId: W.id,
+        sso: "keep",
+      });
+      const tab = await facet.openIn(A.name, at("a.localhost", "/whoami"));
+      for (const url of [
+        at("sso.localhost", "/whoami-sso"),
+        at("a.localhost", "/whoami?back=1"),
+      ]) {
+        await tab.evaluate((to) => void (location.href = to), url);
+        await expect.poll(() => tab.url()).toBe(url);
+      }
+      await new Promise((r) => setTimeout(r, 1_500)); // a move would have started by now
+      expect(tab.isClosed()).toBe(false);
+      expect(tab.url()).toBe(at("a.localhost", "/whoami?back=1"));
+      expect(await facet.api("getTabContainer", await facet.tabIdOf(tab))).toBe(
+        A.id,
+      );
+    });
+
+  test("a typed provider address that redirects to the provider's other site follows the rule", async ({
+    facet,
+  }) => {
+    const A = await facet.container("A");
+    const W = await facet.container("Work");
+    for (const domain of ["a.localhost", "cdn.localhost"])
+      await facet.api("setDomainRule", {
+        domain,
+        action: "always",
+        containerId: W.id,
+        sso: "keep",
+      });
+    const tab = await facet.openIn(A.name, at("b.localhost", "/whoami"));
+    const target = at("cdn.localhost", "/whoami");
+    const moved = await followReplacement(facet, tab, () =>
+      go(tab, at("a.localhost", `/bounce?to=${encodeURIComponent(target)}`)),
+    );
+    expect(moved.url()).toBe(target);
+    expect(await facet.api("getTabContainer", await facet.tabIdOf(moved))).toBe(
+      W.id,
+    );
+  });
 });

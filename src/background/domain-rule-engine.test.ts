@@ -359,6 +359,7 @@ describe("DomainRuleEngine", () => {
       containerId: "apple",
       sso: "keep",
     };
+    const landed = { tabId: 1, frameId: 0, url: "https://www.apple.com/" };
 
     it("is not judged when a page takes the tab there, nor what follows it", async () => {
       const { nav, events, tabs, engine } = setup([apple, always]);
@@ -390,13 +391,45 @@ describe("DomainRuleEngine", () => {
 
     it("a typed address that redirects within the site counts, one that comes from another site does not", async () => {
       const { nav, events, tabs, engine } = setup([apple]);
-      const landed = { tabId: 1, frameId: 0, url: "https://www.apple.com/" };
       tabs.set(1, "shop");
       await nav(1, "https://app.example/login");
       expect(await engine.handleLanded(landed, true, true)).toBe("skipped");
       expect(await nav(1, "http://apple.com/")).toBe("skipped");
       expect(await engine.handleLanded(landed, true, true)).toBe("moved");
       expect(events).toEqual(["replace 1 -> 100 apple https://www.apple.com/"]);
+    });
+
+    it("a typed address that redirects to another provider site of the same container counts", async () => {
+      const icloud = { ...apple, domain: "icloud.com" };
+      for (const [first, outcome] of [
+        [icloud, "moved"],
+        [{ ...icloud, containerId: "other" }, "skipped"],
+        [{ ...icloud, containerId: "home", sso: undefined }, "skipped"],
+      ] as const) {
+        const { nav, tabs, engine } = setup([apple, first]);
+        tabs.set(1, first.sso ? "shop" : "home");
+        await nav(1, "https://icloud.com/");
+        expect(await engine.handleLanded(landed, true, true)).toBe(outcome);
+      }
+    });
+
+    it("a sign-in does not end the exemption of the site it began at, an address the user types does", async () => {
+      const { nav, events, tabs, engine, exemptions } = setup([
+        apple,
+        always,
+        ask,
+      ]);
+      for (const site of ["https://github.com/", "https://reddit.com/"]) {
+        tabs.set(1, "apple");
+        exemptions.markPlacement(1, "apple");
+        await nav(1, site);
+        await nav(1, "https://id.apple.com/auth");
+        expect(await nav(1, site)).toBe("skipped");
+        expect(events).toEqual([]);
+      }
+      await nav(1, landed.url);
+      await engine.handleLanded(landed, true, false);
+      expect(await nav(1, "https://reddit.com/")).toBe("asked");
     });
 
     it("knows a tab the user put there from one a page opened", async () => {
